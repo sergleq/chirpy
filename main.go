@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 )
 
@@ -28,12 +29,26 @@ func main() {
 	server.ListenAndServe()
 }
 
+func replaceBadWords(s string) string {
+	var badWords = [3]string{"kerfuffle", "sharbert", "fornax"}
+	splitStr := strings.Split(s, " ")
+	for index, word := range splitStr {
+		for _, bword := range badWords {
+			if strings.EqualFold(word, bword) {
+				splitStr[index] = "****"
+			}
+		}
+	}
+	s = strings.Join(splitStr, " ")
+	return s
+}
+
 func validateChirpHandler(w http.ResponseWriter, r *http.Request) {
 	type validRequest struct {
 		Body string `json:"body"`
 	}
 	type validResponse struct {
-		Valid bool `json:"valid"`
+		Cleaned_body string `json:"cleaned_body"`
 	}
 	type errorResponse struct {
 		Error string `json:"error"`
@@ -56,9 +71,11 @@ func validateChirpHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	req.Body = replaceBadWords(req.Body)
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	jsonResp, _ := json.Marshal(validResponse{Valid: true})
+	jsonResp, _ := json.Marshal(validResponse{Cleaned_body: req.Body})
 	w.Write(jsonResp)
 }
 
