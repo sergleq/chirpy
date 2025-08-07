@@ -1,20 +1,37 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync/atomic"
+
+	"github.com/sergleq/chirpy/internal/database"
+
+	"github.com/joho/godotenv"
+
+	_ "github.com/lib/pq"
 )
 
 type apiConfig struct {
 	fileserverHits atomic.Int32
+	DB             *database.Queries
 }
 
 var apiCfg apiConfig
 
 func main() {
+	godotenv.Load()
+	dbURL := os.Getenv("DB_URL")
+	db, err := sql.Open("postgres", dbURL)
+	if err != nil {
+		fmt.Println("не загрузилась база данных: ", err)
+	}
+	apiCfg.DB = database.New(db)
+
 	mux := http.NewServeMux()
 	mux.Handle("/app/", apiCfg.middlewareMetricsInc(http.StripPrefix("/app/", http.FileServer(http.Dir(".")))))
 	mux.HandleFunc("GET /api/healthz", healthzHandler)
@@ -39,8 +56,7 @@ func replaceBadWords(s string) string {
 			}
 		}
 	}
-	s = strings.Join(splitStr, " ")
-	return s
+	return strings.Join(splitStr, " ")
 }
 
 func validateChirpHandler(w http.ResponseWriter, r *http.Request) {
