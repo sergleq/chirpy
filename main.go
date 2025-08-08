@@ -56,6 +56,7 @@ func main() {
 	mux.HandleFunc("GET /admin/metrics", apiCfg.metricsHandler)
 	mux.HandleFunc("POST /admin/reset", apiCfg.resetHandler)
 	mux.HandleFunc("POST /api/chirps", apiCfg.chirpsHandler)
+	mux.HandleFunc("GET /api/chirps", apiCfg.getAllChirpsHandler)
 	mux.HandleFunc("POST /api/users", apiCfg.createUserHandler)
 
 	server := http.Server{
@@ -63,6 +64,29 @@ func main() {
 		Handler: mux,
 	}
 	server.ListenAndServe()
+}
+
+func (cfg *apiConfig) getAllChirpsHandler(w http.ResponseWriter, r *http.Request) {
+	dbChirps, err := cfg.DB.GetAllChirps(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"could not get chirps"}`, http.StatusInternalServerError)
+		return
+	}
+
+	chirps := make([]Chirp, 0, len(dbChirps))
+	for _, c := range dbChirps {
+		chirps = append(chirps, Chirp{
+			Id:        c.ID,
+			CreatedAt: c.CreatedAt,
+			UpdatedAt: c.UpdatedAt,
+			Body:      c.Body,
+			User_id:   c.UserID,
+		})
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(chirps)
 }
 
 func (cfg *apiConfig) createUserHandler(w http.ResponseWriter, r *http.Request) {
@@ -94,16 +118,16 @@ func (cfg *apiConfig) createUserHandler(w http.ResponseWriter, r *http.Request) 
 }
 
 func replaceBadWords(s string) string {
-	var badWords = [3]string{"kerfuffle", "sharbert", "fornax"}
-	splitStr := strings.Split(s, " ")
-	for index, word := range splitStr {
-		for _, bword := range badWords {
-			if strings.EqualFold(word, bword) {
-				splitStr[index] = "****"
-			}
+	badWords := map[string]struct{}{
+		"kerfuffle": {}, "sharbert": {}, "fornax": {},
+	}
+	words := strings.Fields(s)
+	for i, word := range words {
+		if _, found := badWords[strings.ToLower(word)]; found {
+			words[i] = "****"
 		}
 	}
-	return strings.Join(splitStr, " ")
+	return strings.Join(words, " ")
 }
 
 func (cfg *apiConfig) chirpsHandler(w http.ResponseWriter, r *http.Request) {
