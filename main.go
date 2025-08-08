@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/joho/godotenv"
+	"github.com/sergleq/chirpy/internal/auth"
 	"github.com/sergleq/chirpy/internal/database"
 
 	_ "github.com/lib/pq"
@@ -60,12 +61,44 @@ func main() {
 	mux.HandleFunc("GET /api/chirps", apiCfg.getAllChirpsHandler)
 	mux.HandleFunc("POST /api/users", apiCfg.createUserHandler)
 	mux.HandleFunc("GET /api/chirps/{chirpID}", apiCfg.getChirpHandler)
+	mux.HandleFunc("POST /api/login", apiCfg.getUserByEmailHandler)
 
 	server := http.Server{
 		Addr:    ":8080",
 		Handler: mux,
 	}
 	server.ListenAndServe()
+}
+
+func (cfg *apiConfig) getUserByEmailHandler(w http.ResponseWriter, r *http.Request) {
+	type request struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	var req request
+	err := json.NewDecoder(r.Body).Decode(&req)
+	if err != nil || req.Email == "" {
+		http.Error(w, `{"error":"invalid request"}`, http.StatusBadRequest)
+		return
+	}
+	dbUser, err := cfg.DB.GetUserByEmail(r.Context(), req.Email)
+	if err != nil {
+		http.Error(w, `Incorrect email or password`, http.StatusUnauthorized)
+		return
+	}
+	if auth.CheckPasswordHash(req.Password, dbUser.HashedPassword) != nil {
+		http.Error(w, `Incorrect email or password`, http.StatusUnauthorized)
+		return
+	}
+	user := User{
+		Id:        dbUser.ID,
+		CreatedAt: dbUser.CreatedAt,
+		UpdatedAt: dbUser.UpdatedAt,
+		Email:     dbUser.Email,
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(user)
 }
 
 func (cfg *apiConfig) getChirpHandler(w http.ResponseWriter, r *http.Request) {
@@ -121,7 +154,8 @@ func (cfg *apiConfig) getAllChirpsHandler(w http.ResponseWriter, r *http.Request
 
 func (cfg *apiConfig) createUserHandler(w http.ResponseWriter, r *http.Request) {
 	type request struct {
-		Email string `json:"email"`
+		Email    string `json:"email"`
+		Password string `json:"password"`
 	}
 	var req request
 	err := json.NewDecoder(r.Body).Decode(&req)
@@ -129,8 +163,15 @@ func (cfg *apiConfig) createUserHandler(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, `{"error":"invalid request"}`, http.StatusBadRequest)
 		return
 	}
-
-	dbUser, err := cfg.DB.CreateUser(r.Context(), req.Email)
+	hsspswd, err := auth.HashPassword(req.Password)
+	if err != nil {
+		http.Error(w, `{"error":"password not hashed"}`, http.StatusInternalServerError)
+		return
+	}
+	dbUser, err := cfg.DB.CreateUser(r.Context(), database.CreateUserParams{
+		Email:          req.Email,
+		HashedPassword: hsspswd,
+	})
 	if err != nil {
 		http.Error(w, `{"error":"could not create user"}`, http.StatusInternalServerError)
 		return
