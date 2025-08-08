@@ -18,10 +18,18 @@ import (
 )
 
 type User struct {
-	ID        uuid.UUID `json:"id"`
+	Id        uuid.UUID `json:"id"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	Email     string    `json:"email"`
+}
+
+type Chirp struct {
+	Id        uuid.UUID `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Body      string    `json:"body"`
+	User_id   uuid.UUID `json:"user_id"`
 }
 
 type apiConfig struct {
@@ -47,7 +55,7 @@ func main() {
 	mux.HandleFunc("GET /api/healthz", healthzHandler)
 	mux.HandleFunc("GET /admin/metrics", apiCfg.metricsHandler)
 	mux.HandleFunc("POST /admin/reset", apiCfg.resetHandler)
-	mux.HandleFunc("POST /api/validate_chirp", validateChirpHandler)
+	mux.HandleFunc("POST /api/chirps", apiCfg.chirpsHandler)
 	mux.HandleFunc("POST /api/users", apiCfg.createUserHandler)
 
 	server := http.Server{
@@ -75,7 +83,7 @@ func (cfg *apiConfig) createUserHandler(w http.ResponseWriter, r *http.Request) 
 	}
 
 	user := User{
-		ID:        dbUser.ID,
+		Id:        dbUser.ID,
 		CreatedAt: dbUser.CreatedAt,
 		UpdatedAt: dbUser.UpdatedAt,
 		Email:     dbUser.Email,
@@ -98,20 +106,17 @@ func replaceBadWords(s string) string {
 	return strings.Join(splitStr, " ")
 }
 
-func validateChirpHandler(w http.ResponseWriter, r *http.Request) {
+func (cfg *apiConfig) chirpsHandler(w http.ResponseWriter, r *http.Request) {
 	type validRequest struct {
-		Body string `json:"body"`
-	}
-	type validResponse struct {
-		Cleaned_body string `json:"cleaned_body"`
+		Body    string `json:"body"`
+		User_id string `json:"user_id"`
 	}
 	type errorResponse struct {
 		Error string `json:"error"`
 	}
 
-	decoder := json.NewDecoder(r.Body)
 	var req validRequest
-	err := decoder.Decode(&req)
+	err := json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		jsonResp, _ := json.Marshal(errorResponse{Error: "Something went wrong"})
@@ -128,10 +133,33 @@ func validateChirpHandler(w http.ResponseWriter, r *http.Request) {
 
 	req.Body = replaceBadWords(req.Body)
 
+	parsedUserID, err := uuid.Parse(req.User_id)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(errorResponse{Error: "Invalid user_id"})
+		return
+	}
+
+	dbChirp, err := cfg.DB.CreateChirp(r.Context(), database.CreateChirpParams{
+		Body:   req.Body,
+		UserID: parsedUserID,
+	})
+	if err != nil {
+		http.Error(w, `{"error":"could not create chirp"}`, http.StatusInternalServerError)
+		return
+	}
+
+	chirp := Chirp{
+		Id:        dbChirp.ID,
+		CreatedAt: dbChirp.CreatedAt,
+		UpdatedAt: dbChirp.UpdatedAt,
+		Body:      dbChirp.Body,
+		User_id:   dbChirp.UserID,
+	}
+
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	jsonResp, _ := json.Marshal(validResponse{Cleaned_body: req.Body})
-	w.Write(jsonResp)
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(chirp)
 }
 
 func healthzHandler(w http.ResponseWriter, r *http.Request) {
