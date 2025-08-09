@@ -20,10 +20,12 @@ import (
 )
 
 type User struct {
-	Id        uuid.UUID `json:"id"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Email     string    `json:"email"`
+	Id           uuid.UUID `json:"id"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	Email        string    `json:"email"`
+	Token        string    `json:"token"`
+	RefreshToken string    `json:"refresh_token"`
 }
 
 type Chirp struct {
@@ -38,6 +40,7 @@ type apiConfig struct {
 	fileserverHits atomic.Int32
 	DB             *database.Queries
 	Platform       string
+	JWTSecret      string
 }
 
 var apiCfg apiConfig
@@ -51,6 +54,7 @@ func main() {
 	}
 	apiCfg.DB = database.New(db)
 	apiCfg.Platform = os.Getenv("PLATFORM")
+	apiCfg.JWTSecret = os.Getenv("JWT_SECRET")
 
 	mux := http.NewServeMux()
 	mux.Handle("/app/", apiCfg.middlewareMetricsInc(http.StripPrefix("/app/", http.FileServer(http.Dir(".")))))
@@ -61,7 +65,9 @@ func main() {
 	mux.HandleFunc("GET /api/chirps", apiCfg.getAllChirpsHandler)
 	mux.HandleFunc("POST /api/users", apiCfg.createUserHandler)
 	mux.HandleFunc("GET /api/chirps/{chirpID}", apiCfg.getChirpHandler)
-	mux.HandleFunc("POST /api/login", apiCfg.getUserByEmailHandler)
+	mux.HandleFunc("POST /api/login", apiCfg.loginHandler)
+	mux.HandleFunc("POST /api/refresh", apiCfg.refreshHandler)
+	mux.HandleFunc("POST /api/revoke", apiCfg.revokeHandler)
 
 	server := http.Server{
 		Addr:    ":8080",
@@ -70,35 +76,159 @@ func main() {
 	server.ListenAndServe()
 }
 
-func (cfg *apiConfig) getUserByEmailHandler(w http.ResponseWriter, r *http.Request) {
-	type request struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
-	}
-	var req request
-	err := json.NewDecoder(r.Body).Decode(&req)
-	if err != nil || req.Email == "" {
-		http.Error(w, `{"error":"invalid request"}`, http.StatusBadRequest)
+func (cfg *apiConfig) revokeHandler(w http.ResponseWriter, r *http.Request) {
+	// Получаем токен из заголовка.
+	tkn, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "missing or invalid Authorization header")
 		return
 	}
+	// Отзываем токен.
+	if err := cfg.DB.RevokeRefreshToken(r.Context(), tkn); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to revoke token")
+		return
+	}
+	writeJSON(w, http.StatusNoContent, "")
+}
+
+func (cfg *apiConfig) refreshHandler(w http.ResponseWriter, r *http.Request) {
+	// Получаем токен из заголовка.
+	tkn, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "missing or invalid Authorization header")
+		return
+	}
+	// Находим пользователя в базе данных по обновляемому токену.
+	dbUser, err := cfg.DB.GetUserFromRefreshToken(r.Context(), tkn)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "invalid refresh token")
+		return
+	}
+	// Проверяем токен.
+	dbRT, err := cfg.DB.GetRefreshToken(r.Context(), tkn)
+	if err != nil || dbRT.RevokedAt.Valid {
+		writeError(w, http.StatusUnauthorized, "invalid refresh token")
+		return
+	}
+	if time.Now().UTC().After(dbRT.ExpiresAt) {
+		writeError(w, http.StatusUnauthorized, "refresh token expired")
+		return
+	}
+	// Выдаём новый токен доступа на час.
+	newAccess, err := auth.MakeJWT(dbUser.ID, cfg.JWTSecret, time.Hour)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create token")
+		return
+	}
+
+	resp := struct {
+		Token string `json:"token"`
+	}{
+		Token: newAccess,
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// loginHandler обрабатывает вход по email+password и выдаёт access JWT.
+// Внимание: параметр expires_in_seconds поддержан, но ограничен сверху defaultAccessTTL.
+func (cfg *apiConfig) loginHandler(w http.ResponseWriter, r *http.Request) {
+	const (
+		maxBodyBytes     = 1 << 20 // 1 MB
+		defaultAccessTTL = time.Hour
+	)
+
+	type loginRequest struct {
+		Email            string `json:"email"`
+		Password         string `json:"password"`
+		ExpiresInSeconds int    `json:"expires_in_seconds,omitempty"`
+	}
+
+	// Ограничим размер тела и запретим неизвестные поля.
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	defer r.Body.Close()
+
+	var req loginRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(&req); err != nil || req.Email == "" || req.Password == "" {
+		writeError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+
+	// Ищем пользователя.
 	dbUser, err := cfg.DB.GetUserByEmail(r.Context(), req.Email)
 	if err != nil {
-		http.Error(w, `Incorrect email or password`, http.StatusUnauthorized)
+		// Одинаковое сообщение для email/пароля — не раскрываем лишнего.
+		writeError(w, http.StatusUnauthorized, "Incorrect email or password")
 		return
 	}
-	if auth.CheckPasswordHash(req.Password, dbUser.HashedPassword) != nil {
-		http.Error(w, `Incorrect email or password`, http.StatusUnauthorized)
+
+	// Проверяем пароль.
+	if err := auth.CheckPasswordHash(req.Password, dbUser.HashedPassword); err != nil {
+		writeError(w, http.StatusUnauthorized, "Incorrect email or password")
 		return
 	}
-	user := User{
-		Id:        dbUser.ID,
-		CreatedAt: dbUser.CreatedAt,
-		UpdatedAt: dbUser.UpdatedAt,
-		Email:     dbUser.Email,
+
+	// TTL токена: по умолчанию 1 час; если клиент просит меньше — позволяем.
+	ttl := defaultAccessTTL
+	if req.ExpiresInSeconds > 0 {
+		if d := time.Duration(req.ExpiresInSeconds) * time.Second; d < defaultAccessTTL {
+			ttl = d
+		}
 	}
+
+	token, err := auth.MakeJWT(dbUser.ID, cfg.JWTSecret, ttl)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create token")
+		return
+	}
+	// Создаём обновляемый токен.
+	refreshToken, err := auth.MakeRefreshToken()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create refresh token")
+		return
+	}
+	// Срок действия обновляемого токена 60 дней.
+	expiresAt := time.Now().UTC().Add(24 * 60 * time.Hour)
+
+	// Записываем обновляемый токен в базу данных.
+	if err := cfg.DB.CreateRefreshToken(r.Context(), database.CreateRefreshTokenParams{
+		Token:     refreshToken,
+		UserID:    dbUser.ID,
+		ExpiresAt: expiresAt,
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create refresh token")
+		return
+	}
+
+	// У нас есть тип User для ответа.
+	resp := User{
+		Id:           dbUser.ID,
+		CreatedAt:    dbUser.CreatedAt,
+		UpdatedAt:    dbUser.UpdatedAt,
+		Email:        dbUser.Email,
+		Token:        token,
+		RefreshToken: refreshToken,
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// Унифицированные помощники.
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(user)
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	type errResp struct {
+		Error string `json:"error"`
+	}
+	writeJSON(w, status, errResp{Error: msg})
 }
 
 func (cfg *apiConfig) getChirpHandler(w http.ResponseWriter, r *http.Request) {
@@ -203,58 +333,80 @@ func replaceBadWords(s string) string {
 
 func (cfg *apiConfig) chirpsHandler(w http.ResponseWriter, r *http.Request) {
 	type validRequest struct {
-		Body    string `json:"body"`
-		User_id string `json:"user_id"`
+		Body string `json:"body"`
 	}
 	type errorResponse struct {
 		Error string `json:"error"`
 	}
 
+	w.Header().Set("Content-Type", "application/json")
+
+	// 1) Bearer
+	tokenString, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(errorResponse{Error: "missing or invalid Authorization header"})
+		return
+	}
+
+	tokenUserID, err := auth.ValidateJWT(tokenString, cfg.JWTSecret)
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(errorResponse{Error: "invalid token"})
+		return
+	}
+
+	// 2) JSON
 	var req validRequest
-	err := json.NewDecoder(r.Body).Decode(&req)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		jsonResp, _ := json.Marshal(errorResponse{Error: "Something went wrong"})
-		w.Write(jsonResp)
-		return
-	}
-
-	if len(req.Body) > 140 {
-		w.WriteHeader(400)
-		jsonResp, _ := json.Marshal(errorResponse{Error: "Chirp is too long"})
-		w.Write(jsonResp)
-		return
-	}
-
-	req.Body = replaceBadWords(req.Body)
-
-	parsedUserID, err := uuid.Parse(req.User_id)
-	if err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(errorResponse{Error: "Invalid user_id"})
+		_ = json.NewEncoder(w).Encode(errorResponse{Error: "invalid JSON"})
 		return
 	}
 
+	// 3) Валидация контента
+	body := strings.TrimSpace(req.Body)
+	if body == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(errorResponse{Error: "chirp body is empty"})
+		return
+	}
+	if len(body) > 140 {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(errorResponse{Error: "Chirp is too long"})
+		return
+	}
+
+	body = replaceBadWords(body)
+
+	// 4) Создание
 	dbChirp, err := cfg.DB.CreateChirp(r.Context(), database.CreateChirpParams{
-		Body:   req.Body,
-		UserID: parsedUserID,
+		Body:   body,
+		UserID: tokenUserID,
 	})
 	if err != nil {
-		http.Error(w, `{"error":"could not create chirp"}`, http.StatusInternalServerError)
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(errorResponse{Error: "could not create chirp"})
 		return
 	}
 
-	chirp := Chirp{
-		Id:        dbChirp.ID,
-		CreatedAt: dbChirp.CreatedAt,
-		UpdatedAt: dbChirp.UpdatedAt,
+	// 5) Ответ
+	resp := struct {
+		ID        uuid.UUID `json:"id"`
+		CreatedAt time.Time `json:"created_at"`
+		UpdatedAt time.Time `json:"updated_at"`
+		Body      string    `json:"body"`
+		UserID    uuid.UUID `json:"user_id"`
+	}{
+		ID:        dbChirp.ID,
+		CreatedAt: dbChirp.CreatedAt.UTC(),
+		UpdatedAt: dbChirp.UpdatedAt.UTC(),
 		Body:      dbChirp.Body,
-		User_id:   dbChirp.UserID,
+		UserID:    dbChirp.UserID,
 	}
 
-	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(chirp)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func healthzHandler(w http.ResponseWriter, r *http.Request) {
