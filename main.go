@@ -69,12 +69,52 @@ func main() {
 	mux.HandleFunc("POST /api/refresh", apiCfg.refreshHandler)
 	mux.HandleFunc("POST /api/revoke", apiCfg.revokeHandler)
 	mux.HandleFunc("PUT /api/users", apiCfg.updateUserHandler)
+	mux.HandleFunc("DELETE /api/chirps/{chirpID}", apiCfg.deleteChirpHundler)
 
 	server := http.Server{
 		Addr:    ":8080",
 		Handler: mux,
 	}
 	server.ListenAndServe()
+}
+
+func (cfg *apiConfig) deleteChirpHundler(w http.ResponseWriter, r *http.Request) {
+	// Парсим ID сообщения из URL.
+	parsedChirpID, err := uuid.Parse(r.PathValue("chirpID"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid chirp ID")
+		return
+	}
+	// Получаем токен доступа пользователя из заголовка.
+	tkn, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "missing or invalid Authorization header")
+		return
+	}
+	// Находим ID пользователя по токену доступа.
+	validUserID, err := auth.ValidateJWT(tkn, cfg.JWTSecret)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "missing or invalid Authorization header")
+		return
+	}
+	// Запрашиваем сообщение(чирп) по ID из базы данных.
+	dbChirp, err := cfg.DB.GetChirp(r.Context(), parsedChirpID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "Chirp is not found")
+		return
+	}
+	// Проверяем является ли полльзователь автором сообщения.
+	if dbChirp.UserID != validUserID {
+		writeError(w, http.StatusForbidden, "chirp removal is prohibited")
+		return
+	}
+	// Удаляем сообщение из базы данных.
+	if err := cfg.DB.DeleteChirp(r.Context(), dbChirp.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "chirp removal failed")
+		return
+	}
+
+	writeJSON(w, http.StatusNoContent, "")
 }
 
 func (cfg *apiConfig) updateUserHandler(w http.ResponseWriter, r *http.Request) {
