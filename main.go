@@ -68,12 +68,65 @@ func main() {
 	mux.HandleFunc("POST /api/login", apiCfg.loginHandler)
 	mux.HandleFunc("POST /api/refresh", apiCfg.refreshHandler)
 	mux.HandleFunc("POST /api/revoke", apiCfg.revokeHandler)
+	mux.HandleFunc("PUT /api/users", apiCfg.updateUserHandler)
 
 	server := http.Server{
 		Addr:    ":8080",
 		Handler: mux,
 	}
 	server.ListenAndServe()
+}
+
+func (cfg *apiConfig) updateUserHandler(w http.ResponseWriter, r *http.Request) {
+	type updateRequest struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	// Декодируем тело запроса в экземпляр структуры updateRequest.
+	var req updateRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || req.Email == "" || req.Password == "" {
+		writeError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	// Получаем токен из заголовка.
+	tkn, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "missing or invalid Authorization header")
+		return
+	}
+	// Находим ID пользователя по токену доступа.
+	validUserID, err := auth.ValidateJWT(tkn, cfg.JWTSecret)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "missing or invalid Authorization header")
+		return
+	}
+	// Хеширем новый пароль пользователя.
+	hashPswd, err := auth.HashPassword(req.Password)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to hash password")
+		return
+	}
+	// Обновляем данные в базе и получаем обновленные данные.
+	updateUser, err := cfg.DB.UpdateUserByID(r.Context(), database.UpdateUserByIDParams{
+		ID:             validUserID,
+		Email:          req.Email,
+		HashedPassword: hashPswd,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update user")
+		return
+	}
+
+	resp := User{
+		Id:        updateUser.ID,
+		CreatedAt: updateUser.CreatedAt,
+		UpdatedAt: updateUser.UpdatedAt,
+		Email:     updateUser.Email,
+	}
+
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (cfg *apiConfig) revokeHandler(w http.ResponseWriter, r *http.Request) {
