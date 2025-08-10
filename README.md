@@ -44,8 +44,7 @@ PLATFORM=dev
 3. Применить миграции БД (если у вас есть миграции в папке проекта):
 
 ```bash
-# пример через golang-migrate (если используете его)
-migrate -path migrations -database "$DB_URL" up
+goose -database "$DB_URL" up
 ```
 
 4. Запуск:
