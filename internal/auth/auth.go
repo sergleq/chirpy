@@ -75,3 +75,12 @@ func GetBearerToken(headers http.Header) (string, error) {
 	}
 	return parts[1], nil
 }
+
+func GetAPIKey(headers http.Header) (string, error) {
+	authHeader := strings.TrimSpace(headers.Get("Authorization"))
+	parts := strings.Fields(authHeader)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "ApiKey") {
+		return "", fmt.Errorf("authorization header not found")
+	}
+	return parts[1], nil
+}

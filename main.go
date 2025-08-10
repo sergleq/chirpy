@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -26,6 +27,7 @@ type User struct {
 	Email        string    `json:"email"`
 	Token        string    `json:"token"`
 	RefreshToken string    `json:"refresh_token"`
+	IsChirpyRed  bool      `json:"is_chirpy_red"`
 }
 
 type Chirp struct {
@@ -41,6 +43,7 @@ type apiConfig struct {
 	DB             *database.Queries
 	Platform       string
 	JWTSecret      string
+	PolkaKey       string
 }
 
 var apiCfg apiConfig
@@ -55,6 +58,7 @@ func main() {
 	apiCfg.DB = database.New(db)
 	apiCfg.Platform = os.Getenv("PLATFORM")
 	apiCfg.JWTSecret = os.Getenv("JWT_SECRET")
+	apiCfg.PolkaKey = os.Getenv("POLKA_KEY")
 
 	mux := http.NewServeMux()
 	mux.Handle("/app/", apiCfg.middlewareMetricsInc(http.StripPrefix("/app/", http.FileServer(http.Dir(".")))))
@@ -70,12 +74,53 @@ func main() {
 	mux.HandleFunc("POST /api/revoke", apiCfg.revokeHandler)
 	mux.HandleFunc("PUT /api/users", apiCfg.updateUserHandler)
 	mux.HandleFunc("DELETE /api/chirps/{chirpID}", apiCfg.deleteChirpHundler)
+	mux.HandleFunc("POST /api/polka/webhooks", apiCfg.levelUpHandler)
 
 	server := http.Server{
 		Addr:    ":8080",
 		Handler: mux,
 	}
 	server.ListenAndServe()
+}
+
+func (cfg *apiConfig) levelUpHandler(w http.ResponseWriter, r *http.Request) {
+	type webhookRequest struct {
+		Event string `json:"event"`
+		Data  struct {
+			UserID string `json:"user_id"`
+		} `json:"data"`
+	}
+	var req webhookRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+
+	apiKey, err := auth.GetAPIKey(r.Header)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, fmt.Sprintf("%v", err))
+		return
+	}
+	if apiKey != cfg.PolkaKey {
+		writeError(w, http.StatusUnauthorized, "access denied")
+		return
+	}
+
+	parsID, err := uuid.Parse(req.Data.UserID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid user ID")
+		return
+	}
+	if req.Event != "user.upgraded" {
+		writeError(w, http.StatusNoContent, "event does not match the expected")
+		return
+	} else {
+		if err := cfg.DB.IncreaseLevelToRed(r.Context(), parsID); err != nil {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+	}
+	writeJSON(w, http.StatusNoContent, "")
 }
 
 func (cfg *apiConfig) deleteChirpHundler(w http.ResponseWriter, r *http.Request) {
@@ -160,10 +205,11 @@ func (cfg *apiConfig) updateUserHandler(w http.ResponseWriter, r *http.Request) 
 	}
 
 	resp := User{
-		Id:        updateUser.ID,
-		CreatedAt: updateUser.CreatedAt,
-		UpdatedAt: updateUser.UpdatedAt,
-		Email:     updateUser.Email,
+		Id:          updateUser.ID,
+		CreatedAt:   updateUser.CreatedAt,
+		UpdatedAt:   updateUser.UpdatedAt,
+		Email:       updateUser.Email,
+		IsChirpyRed: updateUser.IsChirpyRed,
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -304,6 +350,7 @@ func (cfg *apiConfig) loginHandler(w http.ResponseWriter, r *http.Request) {
 		Email:        dbUser.Email,
 		Token:        token,
 		RefreshToken: refreshToken,
+		IsChirpyRed:  dbUser.IsChirpyRed,
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -353,15 +400,51 @@ func (cfg *apiConfig) getChirpHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (cfg *apiConfig) getAllChirpsHandler(w http.ResponseWriter, r *http.Request) {
-	dbChirps, err := cfg.DB.GetAllChirps(r.Context())
-	if err != nil {
-		http.Error(w, `{"error":"could not get chirps"}`, http.StatusInternalServerError)
-		return
-	}
+	q := r.URL.Query()
+	authorID := q.Get("author_id")
 
-	chirps := make([]Chirp, 0, len(dbChirps))
-	for _, c := range dbChirps {
-		chirps = append(chirps, Chirp{
+	sortBy := q.Get("sort")
+
+	var (
+		dbChirps []database.Chirp
+		err      error
+	)
+
+	if authorID != "" {
+		uid, err := uuid.Parse(authorID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid user_id")
+			return
+		}
+		dbChirps, err = cfg.DB.GetAllChirpsByUserID(r.Context(), uid)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not get chirps by user")
+			return
+		}
+	} else {
+		dbChirps, err = cfg.DB.GetAllChirps(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not get chirps")
+			return
+		}
+	}
+	if sortBy == "asc" {
+		chirps := toChirpsResponse(dbChirps)
+		writeJSON(w, http.StatusOK, chirps)
+	}
+	if sortBy == "desc" {
+		chirps := toChirpsResponse(dbChirps)
+		sort.Slice(chirps, func(i, j int) bool {
+			return chirps[i].CreatedAt.After(chirps[j].CreatedAt)
+		})
+		writeJSON(w, http.StatusOK, chirps)
+	}
+}
+
+func toChirpsResponse(rows []database.Chirp) []Chirp {
+	out := make([]Chirp, 0, len(rows))
+	for _, c := range rows {
+		out = append(out, Chirp{
 			Id:        c.ID,
 			CreatedAt: c.CreatedAt,
 			UpdatedAt: c.UpdatedAt,
@@ -369,10 +452,7 @@ func (cfg *apiConfig) getAllChirpsHandler(w http.ResponseWriter, r *http.Request
 			User_id:   c.UserID,
 		})
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(chirps)
+	return out
 }
 
 func (cfg *apiConfig) createUserHandler(w http.ResponseWriter, r *http.Request) {
@@ -401,10 +481,11 @@ func (cfg *apiConfig) createUserHandler(w http.ResponseWriter, r *http.Request) 
 	}
 
 	user := User{
-		Id:        dbUser.ID,
-		CreatedAt: dbUser.CreatedAt,
-		UpdatedAt: dbUser.UpdatedAt,
-		Email:     dbUser.Email,
+		Id:          dbUser.ID,
+		CreatedAt:   dbUser.CreatedAt,
+		UpdatedAt:   dbUser.UpdatedAt,
+		Email:       dbUser.Email,
+		IsChirpyRed: dbUser.IsChirpyRed,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
